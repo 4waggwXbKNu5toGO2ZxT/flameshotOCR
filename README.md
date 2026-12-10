@@ -98,6 +98,26 @@
 - In-app screenshot editing.
 - DBus interface.
 - Upload to Imgur.
+- Built-in OCR text extraction with copy-to-clipboard (Windows, this fork).
+
+## Text extraction (OCR) — fork addition
+
+This fork adds text recognition, powered by the OCR engine built into
+Windows 10/11 (`Windows.Media.Ocr` — the same offline engine PowerToys
+Text Extractor uses). No third-party dependencies.
+
+- Every finished selection is recognized automatically in the background;
+  the screenshot itself is never modified.
+- The **"Extract text"** toolbar button (shortcut `O`) toggles a text
+  selection mode: detected words get hover outlines and can be picked by
+  click or drag in reading order.
+- **Ctrl+C** (or the copy button) copies the selected **text** to the
+  clipboard while words are selected; with no text selected it copies the
+  screenshot as usual.
+- Requires an installed OCR language pack (Settings → Time & Language →
+  Language & region; `en-US` ships with Windows, more can be added).
+- Windows-only behind the `ENABLE_OCR` CMake option (default on, needs
+  MSVC + Windows SDK); on other platforms the feature is compiled out.
 
 ## Usage
 
