@@ -1,3 +1,12 @@
+if (ENABLE_OCR)
+target_sources(
+  flameshot
+  PRIVATE ocr/ocrtool.h
+          ocr/ocrtool.cpp
+          ocr/ocrengine.h
+          ocr/ocrengine.cpp)
+endif()
+
 target_sources(flameshot PRIVATE arrow/arrowtool.h arrow/arrowtool.cpp)
 target_sources(flameshot PRIVATE pixelate/pixelatetool.h pixelate/pixelatetool.cpp)
 target_sources(flameshot PRIVATE circle/circletool.h circle/circletool.cpp)

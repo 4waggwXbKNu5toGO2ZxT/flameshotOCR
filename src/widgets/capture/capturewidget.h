@@ -13,6 +13,9 @@
 
 #include "tools/capturecontext.h"
 #include "tools/capturetool.h"
+#ifdef ENABLE_OCR
+#include "tools/ocr/ocrengine.h"
+#endif
 #include "utils/confighandler.h"
 #include "widgets/capture/buttonhandler.h"
 #include "widgets/capture/capturetoolbutton.h"
@@ -157,6 +160,33 @@ private:
     CaptureTool::Type activeButtonToolType() const;
 
     QPoint snapToGrid(const QPoint& point) const;
+
+#ifdef ENABLE_OCR
+    // OCR text extraction (see OcrTool)
+    bool ocrModeActive() const;
+    bool ocrHasSelection() const;
+    int ocrWordAt(const QPoint& pos) const;
+    void ocrPress(const QPoint& pos);
+    void ocrDragTo(const QPoint& pos);
+    void ocrRelease();
+    void ocrCopySelection();
+    void ocrRecognizeSelection();
+    void ocrApplyResults(const QVector<Ocr::TextLine>& lines,
+                         const QString& error,
+                         qreal scale);
+    void ocrClearResults();
+    void drawOcrOverlay(QPainter& painter);
+
+    // Detected words in widget coordinates, in reading order
+    QVector<Ocr::Word> m_ocrWords;
+    QVector<int> m_ocrWordLines;
+    int m_ocrHover = -1;
+    int m_ocrAnchor = -1;
+    int m_ocrHead = -1;
+    bool m_ocrDragging = false;
+    bool m_ocrPending = false;
+    QRect m_ocrRect;
+#endif
 
     ////////////////////////////////////////
     // Class members

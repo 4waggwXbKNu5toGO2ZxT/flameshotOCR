@@ -13,6 +13,7 @@
 #include "config/cacheutils.h"
 #include "config/generalconf.h"
 #include "core/flameshot.h"
+#include "core/flameshotdaemon.h"
 #include "core/qguiappcurrentscreen.h"
 #include "tools/copy/copytool.h"
 #include "utils/abstractlogger.h"
@@ -683,6 +684,11 @@ void CaptureWidget::paintEvent(QPaintEvent* paintEvent)
         save = true;
     }
     painter.drawPixmap(0, 0, m_context.screenshot);
+#ifdef ENABLE_OCR
+    if (ocrModeActive()) {
+        drawOcrOverlay(painter);
+    }
+#endif
     if (m_selection && m_xywhDisplay) {
         const QRect& selection = m_selection->geometry().normalized();
         const qreal scale = m_context.screenshot.devicePixelRatio();
@@ -888,6 +894,16 @@ void CaptureWidget::mousePressEvent(QMouseEvent* e)
     if (m_selection->getMouseSide(e->pos()) != SelectionWidget::CENTER) {
         m_panel->setActiveLayer(-1);
     }
+#ifdef ENABLE_OCR
+    // In text selection mode, left clicks pick text (unless they land on a
+    // resize handle of the selection).
+    if (ocrModeActive() && e->button() == Qt::LeftButton &&
+        m_selection->isVisible() &&
+        m_selection->getMouseSide(e->pos()) == SelectionWidget::CENTER) {
+        ocrPress(e->pos());
+        return;
+    }
+#endif
     if (e->button() == Qt::RightButton) {
         if (m_activeTool && m_activeTool->editMode()) {
             return;
@@ -938,8 +954,15 @@ void CaptureWidget::mouseDoubleClickEvent(QMouseEvent* event)
             }
         }
     } else if (m_selection->geometry().contains(event->pos())) {
+#ifdef ENABLE_OCR
+        // Double click picks words in text selection mode, so it must not
+        // also copy the screenshot.
+        if ((event->button() == Qt::LeftButton) && !ocrModeActive() &&
+            (m_config.copyOnDoubleClick())) {
+#else
         if ((event->button() == Qt::LeftButton) &&
             (m_config.copyOnDoubleClick())) {
+#endif
             CopyTool copyTool;
             connect(&copyTool,
                     &CopyTool::requestAction,
@@ -963,7 +986,23 @@ void CaptureWidget::mouseMoveEvent(QMouseEvent* e)
     }
 
     m_context.mousePos = e->pos();
+#ifdef ENABLE_OCR
+    if (m_ocrDragging) {
+        ocrDragTo(e->pos());
+        update();
+        return;
+    }
+#endif
     if (e->buttons() != Qt::LeftButton) {
+#ifdef ENABLE_OCR
+        if (ocrModeActive() && m_selection->isVisible()) {
+            int word = ocrWordAt(e->pos());
+            if (word != m_ocrHover) {
+                m_ocrHover = word;
+                update();
+            }
+        }
+#endif
         updateTool(activeButtonTool());
         updateCursor();
         return;
@@ -1028,6 +1067,13 @@ void CaptureWidget::mouseMoveEvent(QMouseEvent* e)
 
 void CaptureWidget::mouseReleaseEvent(QMouseEvent* e)
 {
+#ifdef ENABLE_OCR
+    if (m_ocrDragging && e->button() == Qt::LeftButton) {
+        ocrRelease();
+        update();
+        return;
+    }
+#endif
     if (e->button() == Qt::LeftButton && m_colorPicker->isVisible()) {
         // Color picker
         if (m_colorPicker->isVisible() && m_panel->activeLayerIndex() >= 0 &&
@@ -1355,7 +1401,10 @@ void CaptureWidget::initSelection()
         QRect constrainedToCaptureArea =
           m_selection->geometry().intersected(rect());
         m_context.selection = extendedRect(constrainedToCaptureArea);
-
+#ifdef ENABLE_OCR
+        // Stale coordinates, wait for the selection to settle again
+        ocrClearResults();
+#endif
         m_buttonHandler->hide();
         updateCursor();
         updateSizeIndicator();
@@ -1371,6 +1420,11 @@ void CaptureWidget::initSelection()
             }
             m_buttonHandler->updatePosition(m_selection->geometry());
             m_buttonHandler->show();
+#ifdef ENABLE_OCR
+            // Extract the text automatically in the background, the
+            // capture itself stays untouched.
+            ocrRecognizeSelection();
+#endif
         } else {
             m_buttonHandler->hide();
         }
@@ -1400,6 +1454,16 @@ void CaptureWidget::setState(CaptureToolButton* b)
     if (!b) {
         return;
     }
+
+#ifdef ENABLE_OCR
+    // While text selection mode is active and text is selected, Ctrl+C (or
+    // the copy button) copies the selected text instead of the screenshot.
+    if (b->tool()->type() == CaptureTool::TYPE_COPY && ocrModeActive() &&
+        ocrHasSelection()) {
+        ocrCopySelection();
+        return;
+    }
+#endif
 
     commitCurrentTool();
     if (m_toolWidget && m_activeTool) {
@@ -1914,6 +1978,179 @@ CaptureTool::Type CaptureWidget::activeButtonToolType() const
     }
     return activeTool->type();
 }
+
+#ifdef ENABLE_OCR
+
+bool CaptureWidget::ocrModeActive() const
+{
+    return activeButtonToolType() == CaptureTool::TYPE_OCR;
+}
+
+bool CaptureWidget::ocrHasSelection() const
+{
+    return m_ocrAnchor != -1 && m_ocrHead != -1;
+}
+
+int CaptureWidget::ocrWordAt(const QPoint& pos) const
+{
+    for (int i = 0; i < m_ocrWords.size(); ++i) {
+        // Slightly enlarged so thin words are still clickable
+        if (m_ocrWords.at(i).rect.adjusted(-3, -3, 3, 3).contains(pos)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void CaptureWidget::ocrPress(const QPoint& pos)
+{
+    m_ocrHover = -1;
+    m_ocrAnchor = ocrWordAt(pos);
+    m_ocrHead = m_ocrAnchor;
+    m_ocrDragging = true;
+    update();
+}
+
+void CaptureWidget::ocrDragTo(const QPoint& pos)
+{
+    int word = ocrWordAt(pos);
+    if (word != -1) {
+        m_ocrHead = word;
+    }
+    if (m_ocrAnchor == -1 && m_ocrHead != -1) {
+        // Started the drag on empty space but reached a word meanwhile
+        m_ocrAnchor = m_ocrHead;
+    }
+}
+
+void CaptureWidget::ocrRelease()
+{
+    m_ocrDragging = false;
+    m_ocrHover = -1;
+    if (m_ocrAnchor == -1 || m_ocrHead == -1) {
+        // Released without touching any word: drop the selection
+        m_ocrAnchor = -1;
+        m_ocrHead = -1;
+    }
+}
+
+void CaptureWidget::ocrCopySelection()
+{
+    const int first = qMin(m_ocrAnchor, m_ocrHead);
+    const int last = qMax(m_ocrAnchor, m_ocrHead);
+    FlameshotDaemon::copyToClipboard(
+      Ocr::assembleText(m_ocrWords, m_ocrWordLines, first, last),
+      tr("Text copied to clipboard."));
+}
+
+void CaptureWidget::ocrRecognizeSelection()
+{
+    const QRect selection = m_selection->geometry().normalized();
+    if (selection.isEmpty() || selection == m_ocrRect || m_ocrPending) {
+        return;
+    }
+    ocrClearResults();
+    m_ocrRect = selection;
+    m_ocrPending = true;
+
+    // The pristine screenshot is used so that drawings don't confuse the
+    // OCR engine.
+    const qreal scale = m_context.origScreenshot.devicePixelRatio();
+    const QRect deviceSelection(qRound(selection.left() * scale),
+                                qRound(selection.top() * scale),
+                                qRound(selection.width() * scale),
+                                qRound(selection.height() * scale));
+    const QImage image =
+      m_context.origScreenshot.copy(deviceSelection).toImage();
+
+    QPointer<CaptureWidget> guard(this);
+    Ocr::recognize(image,
+                   [guard, scale](const QVector<Ocr::TextLine>& lines,
+                                  const QString& error) {
+                       if (guard.isNull()) {
+                           return;
+                       }
+                       guard->ocrApplyResults(lines, error, scale);
+                   });
+}
+
+void CaptureWidget::ocrApplyResults(const QVector<Ocr::TextLine>& lines,
+                                    const QString& error,
+                                    qreal scale)
+{
+    m_ocrPending = false;
+    m_ocrHover = -1;
+    m_ocrAnchor = -1;
+    m_ocrHead = -1;
+    m_ocrWords.clear();
+    m_ocrWordLines.clear();
+
+    // Results belong to m_ocrRect and are relative to its top-left corner
+    // in device pixels; convert to widget coordinates.
+    const QPointF origin(m_ocrRect.left(), m_ocrRect.top());
+    int lineIndex = 0;
+    for (const auto& line : lines) {
+        for (const auto& word : line) {
+            QRectF rect = word.rect;
+            rect.moveTopLeft(QPointF(origin.x() + rect.left() / scale,
+                                     origin.y() + rect.top() / scale));
+            rect.setSize(QSizeF(rect.width() / scale, rect.height() / scale));
+            m_ocrWords.append({ rect, word.text });
+            m_ocrWordLines.append(lineIndex);
+        }
+        ++lineIndex;
+    }
+
+    if (m_ocrWords.isEmpty() && ocrModeActive()) {
+        m_notifierBox->showMessage(error.isEmpty() ? tr("No text found")
+                                                   : error);
+    }
+    update();
+}
+
+void CaptureWidget::ocrClearResults()
+{
+    m_ocrHover = -1;
+    m_ocrAnchor = -1;
+    m_ocrHead = -1;
+    m_ocrDragging = false;
+    m_ocrWords.clear();
+    m_ocrWordLines.clear();
+    m_ocrRect = QRect();
+}
+
+void CaptureWidget::drawOcrOverlay(QPainter& painter)
+{
+    if (m_ocrWords.isEmpty()) {
+        return;
+    }
+    painter.save();
+
+    if (ocrHasSelection()) {
+        const int first = qMin(m_ocrAnchor, m_ocrHead);
+        const int last = qMax(m_ocrAnchor, m_ocrHead);
+        QColor fill = m_contrastUiColor;
+        fill.setAlpha(80);
+        for (int i = first; i <= last && i < m_ocrWords.size(); ++i) {
+            painter.fillRect(m_ocrWords.at(i).rect, fill);
+            painter.setPen(QPen(m_contrastUiColor, 1));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawRect(m_ocrWords.at(i).rect);
+        }
+    } else if (m_ocrHover != -1) {
+        const QRectF& rect = m_ocrWords.at(m_ocrHover).rect;
+        // Same double-outline style as the object selection
+        painter.setPen(QPen(Qt::black, 1));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawRect(rect);
+        painter.setPen(QPen(Qt::white, 1, Qt::DotLine));
+        painter.drawRect(rect);
+    }
+
+    painter.restore();
+}
+
+#endif
 
 QPoint CaptureWidget::snapToGrid(const QPoint& point) const
 {
